@@ -1,131 +1,182 @@
-test/fakes, testdata in-memory fakes, the 10-line sample dataset
-
 # Tessera Pipeline
 
-Tessera Pipeline is a Go MVP for preparing canonical JSONL training data. A
-client uploads a dataset, the API records a job and line-based batches in
-PostgreSQL, and independent workers validate and normalize records, remove
-exact text duplicates, filter by length, and write processed JSONL shards to
-private object storage. Clients can check progress, read a report, and download
-the ordered output.
+Tessera takes a JSONL file of text records, checks and cleans each record, and
+returns a new JSONL file containing the records that passed. It keeps the
+uploaded source unchanged so the processing result can be traced back to its
+input.
 
-The current implementation uses PostgreSQL polling. Kafka, alternate input
-formats, tokenization, quality scoring, and model-training orchestration are
-intentionally out of scope until the MVP workflow is understood and measured.
+The current version is a Go API plus one or more Go workers. PostgreSQL stores
+the workflow and acts as the work queue. MinIO stores the raw upload and
+processed output. **Kafka is not currently used.**
 
-For the detailed code walkthrough, data lifecycle, failure behavior, and an
-interview-ready explanation, see the [Low-Level Developer Guide](docs/LOW_LEVEL_GUIDE.md).
+## What the domain terms mean here
 
-## Architecture
+These words have specific roles in this application:
 
-Solid nodes and arrows are implemented in the MVP. Dashed nodes/arrows are
-possible later work, not runtime dependencies.
+| Name | In Tessera |
+| --- | --- |
+| **Dataset** | One uploaded source file and its storage key. It is the preserved input, not a row-per-document collection or the processed output. |
+| **Document** | One JSON object on one JSONL line. Go represents it as `document.Record`; workers parse it while processing. There is no documents table. |
+| **Job** | One run of the processing rules against a Dataset, with a saved config, status, and total counts. Uploading the same file again creates another Job. |
+| **Batch** | A line range within a Job and the unit of work claimed by a worker. It tracks its lease, outcome counts, and output shard. |
+| **Deduplication** | Within one Job, hash normalized text with SHA-256. The first claim for a hash is eligible for output; later matching claims are counted as duplicates and omitted. The original source is not changed. |
 
-```mermaid
-flowchart LR
-    client[CLI or HTTP client] --> api[Go API]
-    api -->|raw JSONL| objects[(Private object storage)]
-    api -->|datasets, jobs, batches| db[(PostgreSQL)]
-    db -->|claim pending batch| worker[Go polling worker]
-    objects -->|read original lines| worker
-    worker -->|dedup claims and batch/job counts| db
-    worker -->|deterministic JSONL shards| objects
-    client -->|status and report| api
-    api -->|ordered output stream| client
-    objects -.->|later: training artifacts| consumer[Training consumer]
-    broker[Kafka, deferred] -.->|later: wake workers| worker
-    adapters[CSV and HTML adapters, deferred] -.-> api
-    worker -.->|later stages| later[Quality scoring and tokenization]
-    classDef mvp stroke:#247a48,stroke-width:2px;
-    classDef planned stroke:#727b86,stroke-width:2px,stroke-dasharray:5 5;
-    class api,db,objects,worker mvp;
-    class broker,adapters,later,consumer planned;
+Every input line receives exactly one outcome:
+
+```text
+input = accepted + duplicate + invalid + filtered
 ```
 
-### MVP scope
+See the [Low-Level Developer Guide](docs/LOW_LEVEL_GUIDE.md) for the full
+domain relationships, implementation walkthrough, failure behavior, and the
+planned Kafka boundary.
 
-- Multipart upload with configurable minimum/maximum text length and batch size.
-- Optional staged upload followed by an explicit process request.
-- PostgreSQL-backed datasets, jobs, line-range batches, leases, and exact-dedup claims.
-- Horizontal worker processes that claim work with `FOR UPDATE SKIP LOCKED`.
-- Per-batch counts, deterministic output keys, completed-job reports, and ordered JSONL download.
-- MinIO for shared object storage; a local filesystem adapter is available for tests and development.
+## How one upload moves through the system
 
-### Main components
-
-| Path                                  | Responsibility                                                      |
-| ------------------------------------- | ------------------------------------------------------------------- |
-| `cmd/api`, `cmd/worker`               | Separate API and worker process entry points                        |
-| `domain/`                             | Core entities, repository contracts, and shared errors              |
-| `service/`                            | Ingest, pure document processing, batching, and job/report behavior |
-| `internal/handler`, `internal/router` | HTTP endpoints and request/response mapping                         |
-| `internal/worker`                     | Poll, lease, process, and complete batches                          |
-| `infrastructure/`                     | PostgreSQL, transaction, MinIO, and local-storage adapters          |
-| `internal/db/`                        | SQL migrations, sqlc queries, and connection pool                   |
-| `di/`                                 | Concrete dependency wiring for each process                         |
-
-## Run Locally
-
-Requirements: Go 1.24.2+, Docker Compose, and `golang-migrate` for applying
-migrations. `sqlc` is only needed when changing query definitions.
-
-```bash
-cp .env.example .env
-make up
-docker compose --profile app up -d minio
-make migrate-up
-go test ./...
-make run-api       # terminal 1
-make run-worker    # terminal 2
+```text
+Client
+  │ multipart JSONL
+  ▼
+API ───────────────► MinIO: untouched source JSONL
+  │
+  └── PostgreSQL: Dataset + Job + pending Batches
+                         │
+                    worker polls and leases a Batch
+                         │
+                         ├── reads source lines from MinIO
+                         ├── parses, validates, normalizes, filters
+                         ├── claims normalized-text hash in PostgreSQL
+                         ├── writes a JSONL shard to MinIO
+                         └── commits batch status and Job counts
+  │
+  ▼
+Client reads Job status/report and downloads ordered output shards
 ```
 
-For multiple local workers, give each process a distinct `WORKER_ID`. To run
-the API and worker in Compose, apply migrations first, then use
-`docker compose --profile app up --build`; the Compose app uses the internal
-PostgreSQL and MinIO service addresses. Host-run programs use `localhost`.
+PostgreSQL is the current queue: each worker polls for a pending or expired
+batch lease. The database is also the source of truth for job/batch status,
+counts, and dedup claims. MinIO contains the original file and per-batch
+outputs.
 
-`make test` enables Go's race detector and therefore needs CGO plus a C compiler.
-`go test ./...` is the portable test command when those are unavailable.
+## Run locally
+
+Requirements: Go 1.24+, Docker Compose, and the `migrate` CLI.
+
+1. Copy `.env.example` to `.env`. Replace the example MinIO access key and
+   secret with local development values. The provided database URL matches
+   the local Compose PostgreSQL credentials.
+2. Start PostgreSQL and MinIO:
+
+   ```sh
+   docker compose --profile app up -d postgres minio
+   ```
+
+3. Apply the database migrations:
+
+   ```sh
+   make migrate-up
+   ```
+
+4. Start the API and worker in separate terminals:
+
+   ```sh
+   go run ./cmd/api
+   ```
+
+   ```sh
+   go run ./cmd/worker
+   ```
+
+The API listens on `http://localhost:8080`. MinIO's S3 API is
+`http://localhost:9000`; its console is on port `9001`. The MinIO adapter
+creates the configured bucket if it does not exist. Keep `.env` local and do
+not commit credentials.
+
+## Try the sample
+
+Submit the repository's sample JSONL file:
+
+```sh
+curl.exe -F "file=@testdata/reviews.jsonl" -F "min_length=10" -F "batch_size=1000" http://localhost:8080/api/v1/datasets
+```
+
+The response contains a `job_id`, `QUEUED` status, and input line count. Use
+that ID to check progress and, after completion, fetch the report and output:
+
+```sh
+$jobId = "paste-job-id-from-submit-response"
+curl.exe "http://localhost:8080/api/v1/jobs/$jobId"
+curl.exe "http://localhost:8080/api/v1/jobs/$jobId/report"
+curl.exe -o cleaned.jsonl "http://localhost:8080/api/v1/jobs/$jobId/output"
+```
+
+The commands above use PowerShell syntax; on other shells, set the job ID in
+that shell's variable syntax.
+
+The sample has 10 input lines. With its default whitespace normalization and
+the `min_length=10` setting above, the completed counts are 4 accepted, 2
+duplicates, 3 invalid, and 1 filtered. The report and output endpoints return
+HTTP 409 until the Job is complete.
 
 ## API
 
-All API routes are under `/api/v1`.
+All routes are under `/api/v1`.
 
-| Method and path                    | Purpose                                                                                                          |
-| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `POST /datasets`                   | Upload and submit canonical JSONL in one request; optional form fields: `min_length`, `max_length`, `batch_size` |
-| `POST /uploads`                    | Stage a file without creating a job; multipart field is `file`                                                   |
-| `POST /uploads/{uploadID}/process` | Create the dataset/job/batches for a staged upload                                                               |
-| `GET /jobs/{jobID}`                | Read job status and counts                                                                                       |
-| `GET /jobs/{jobID}/report`         | Read the completed-job report                                                                                    |
-| `GET /jobs/{jobID}/output`         | Download completed output as JSONL                                                                               |
-| `GET /healthz`, `GET /readyz`      | Liveness and readiness checks                                                                                    |
+| Method and route | Purpose |
+| --- | --- |
+| `POST /datasets` | Upload and submit a JSONL file in multipart field `file`. Optional fields: `min_length`, `max_length`, `batch_size`. |
+| `POST /uploads` | Stage a file without creating a Dataset or Job yet. |
+| `POST /uploads/{uploadID}/process` | Create the Dataset, Job, and Batches from a staged upload. |
+| `GET /jobs/{jobID}` | Read Job status and counts. |
+| `GET /jobs/{jobID}/report` | Read the completed Job's config, counts, and output shard keys. |
+| `GET /jobs/{jobID}/output` | Stream the completed output JSONL in batch order. |
+| `GET /healthz`, `GET /readyz` | Liveness and readiness checks. |
 
-Example direct submit and follow-up:
+Uploads are limited by `MAX_UPLOAD_MB`. Set `DATABASE_URL`,
+`MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, and `MINIO_BUCKET`
+in `.env`.
 
-```bash
-curl -F 'file=@testdata/reviews.jsonl' \
-     -F 'min_length=10' -F 'batch_size=100' \
-     http://localhost:8080/api/v1/datasets
+## Where Kafka would fit
 
-curl http://localhost:8080/api/v1/jobs/<jobID>
-curl http://localhost:8080/api/v1/jobs/<jobID>/report
-curl -o cleaned.jsonl http://localhost:8080/api/v1/jobs/<jobID>/output
+Kafka would be an alternative way to notify workers that a Batch is ready. A
+message would identify a `job_id` and `batch_id`; it would not carry the
+dataset contents or replace PostgreSQL or MinIO. Workers would still read the
+raw object, apply the same processing rules, store output shards, and record
+durable completion/counts in PostgreSQL.
+
+Kafka is not needed for the current MVP: PostgreSQL already provides durable
+batch rows, atomic concurrent claims, leases, and crash recovery. Consider
+Kafka if measured database polling becomes a bottleneck, lower-latency
+dispatch is needed, or several independent consumers need batch events. A real
+integration also needs to safely coordinate the PostgreSQL batch transaction
+with Kafka publication (typically a transactional outbox), plus consumer
+redelivery/retry handling. The current broker package and Compose Kafka
+configuration are placeholders only; there is no active Kafka producer or
+consumer.
+
+## Code map and checks
+
+| Path | Responsibility |
+| --- | --- |
+| `cmd/api`, `cmd/worker` | API and worker process entry points |
+| `domain/` | Core data structures and repository/storage interfaces |
+| `service/ingest` | Save original upload; create Dataset, Job, and Batches |
+| `service/processing` | Parse, validate, normalize, filter, and hash one record |
+| `service/batching` | Split source line counts into batch ranges |
+| `internal/worker` | Poll, lease, process, and complete batches |
+| `service/job` | Read status, build reports, and stream ordered output |
+| `infrastructure/` | PostgreSQL, MinIO, and local filesystem adapters |
+| `internal/db/queries`, `internal/db/migrations` | SQL queries and database schema |
+| `di/` | Wire concrete implementations into API and worker |
+
+Run the test suite with:
+
+```sh
+go test ./...
+go vet ./...
 ```
 
-The output and report return HTTP 409 until processing is complete. Uploads are
-limited by `MAX_UPLOAD_MB`. Configure `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`,
-`MINIO_SECRET_KEY`, and `MINIO_BUCKET` in `.env`; MinIO's S3 API is port 9000
-(the console on port 9001 is not an endpoint).
-
-## Tests and Design Notes
-
-Run `go test ./...`. Tests cover parsing/processing, batch splitting, upload
-handling, storage adapters, job output/report behavior, and an integration-style
-ingest-to-worker-to-download flow using local storage and in-memory repositories.
-
-PostgreSQL is the source of truth. Batch completion and job outcome-count
-aggregation share one transaction; deterministic shard names make retries
-overwrite the same output object. Deduplication hashes normalized text and is
-scoped to a job. See the [Low-Level Developer Guide](docs/LOW_LEVEL_GUIDE.md)
-for the detailed algorithm, failure boundaries, and known limitations.
+The ingest-to-worker-to-output integration-style test uses local object
+storage and in-memory repositories; it does not start real PostgreSQL or
+MinIO. `make test` also enables Go's race detector and requires CGO plus a C
+compiler.

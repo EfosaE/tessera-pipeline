@@ -1,20 +1,26 @@
 # Low-Level Developer Guide
 
-This guide describes what the current code does, where each responsibility
-lives, and the tradeoffs in the MVP. It is intended as a code-reading map and
-as a practical explanation of the project in a technical interview.
+This guide explains the Tessera implementation from the end-to-end flow into
+its domain concepts: what each concept means here, how one uploaded line
+moves through the system, which packages perform each step, and where Kafka
+would fit if the current queue stops meeting operational needs.
 
 ## 1. The Short Version
 
-Tessera accepts canonical JSON Lines (JSONL), stores the untouched source in
-object storage, and records a job plus line-range batches in PostgreSQL. Worker
-processes compete to lease batches, parse and validate each record, normalize
-text, filter by configured length, and use a shared PostgreSQL table to detect
-exact text duplicates. Each batch writes a deterministic JSONL shard. The API
-reports progress and streams the completed shards in batch order.
+Tessera takes a JSONL file and produces a cleaned JSONL output:
 
-PostgreSQL is both the durable workflow state and the MVP work queue. There is
-no Kafka dependency in the active code path.
+1. The API saves the original file in object storage.
+2. PostgreSQL records the file, a processing job, and line-range batches.
+3. Workers claim batches from PostgreSQL, process each input line, and write
+   one output shard per batch.
+4. PostgreSQL records batch completion and job-wide counts.
+5. The API reports status and streams the completed shards in order.
+
+In the current MVP, PostgreSQL is both the durable workflow database and the
+work queue. Workers poll it; Kafka is not running or required. Deduplication
+means comparing SHA-256 hashes of normalized text within a job. A duplicate
+is counted and left out of the processed output; the original upload is never
+modified.
 
 ## 2. Runtime Shape
 
@@ -55,24 +61,117 @@ connect to the same PostgreSQL database and MinIO bucket. Domain interfaces
 keep service code independent from pgx and the MinIO SDK; concrete adapters
 live under `infrastructure/`.
 
-## 3. Data Model
+### Where Kafka fits (and why it is not used yet)
 
-| Entity/table    | Meaning                                                                       |
-| --------------- | ----------------------------------------------------------------------------- |
-| Dataset         | One preserved source file and its original object key/document count          |
-| Job             | One processing request/configuration and aggregate outcome counts             |
-| Batch           | A 0-based work item covering a 1-based inclusive range of source lines        |
-| Dedup hash      | The first `(batch, document ID)` to claim a normalized text hash within a job |
-| Upload metadata | Optional staging record linking a staged object to the job created from it    |
+**Current implementation:** `ingest.Submit` writes Dataset, Job, and Batch
+rows in a PostgreSQL transaction. `worker.Runner.Run` repeatedly calls
+`batch.Repository.ClaimNext`; the SQL query atomically leases one available
+batch using `FOR UPDATE SKIP LOCKED`. PostgreSQL therefore already acts as the
+work queue as well as the source of truth. This is simple and sufficient for
+the current MVP.
 
-The job stores the processing configuration as JSONB. Counts satisfy:
+**Possible Kafka implementation:** Kafka would sit between “batches are ready”
+and “workers start processing them.” A message would carry identifiers such
+as `job_id` and `batch_id`, not the source file or the document contents. A
+worker would receive the message, load the batch/job and raw source from the
+existing stores, run the same processing rules, write the same output shard,
+and record completion in PostgreSQL. Kafka would distribute/wake work; it
+would not replace the Dataset, Job, Batch, dedup, or object-storage roles.
+
+There is an important consistency problem to solve before publishing those
+messages: the API cannot atomically commit both a PostgreSQL transaction and a
+Kafka publish. If it commits the Batch row but crashes before publishing, the
+batch can be stranded; if it publishes first and the database transaction
+rolls back, Kafka contains a task for nonexistent work. A production-ready
+integration should add a **transactional outbox**: record the task in
+PostgreSQL in the same transaction as the Batch, then have a publisher relay
+outbox rows to Kafka. Consumers must also tolerate redelivery by using
+PostgreSQL batch state and the existing idempotent completion/dedup behavior.
+
+Kafka becomes worth considering when measurements or product requirements
+show that database polling/claiming is a bottleneck, workers need lower-latency
+dispatch, multiple independent consumer groups need the same work events, or
+bursty workloads need broker-based buffering. It also adds deployment and
+operational cost, retries/offset handling, monitoring, and outbox work; the
+Compose file notes a substantial memory cost for a single-broker local setup.
+Do not add Kafka merely because the placeholder package exists.
+
+`domain/broker/broker.go` currently defines only placeholder publisher and
+consumer interfaces. There is no Kafka client, producer, consumer, topic
+configuration, outbox, or active Kafka code path. `internal/config` and
+`docker-compose.yml` contain TODO/commented placeholders only.
+
+## 3. Domain Model: What These Names Mean in Tessera
+
+These are not interchangeable labels. Each one answers a different question:
+
+| Concept | Meaning in this codebase | Where it lives / why it exists |
+| --- | --- | --- |
+| **Dataset** | The uploaded source file as an immutable input: its ID, original filename, object-storage key, and number of JSONL lines. It is not the cleaned output and does not mean a separate database row for every document. | `domain/dataset`; `datasets` table plus the untouched source object in MinIO. |
+| **Document** | One input record, represented in Go as `document.Record` (`id`, `text`, optional `source` and `metadata`) and encoded as one JSONL line. `processing.ParseLine` creates this value while a worker is processing; the MVP does not store a `documents` table. | `domain/document`; parsed from the raw object and, if accepted, serialized into an output shard. |
+| **Job** | One attempt to process a Dataset using one saved `ProcessingConfig`. It owns the status and aggregate counts, and it is the scope for duplicate detection. Submitting the same file again creates another Job. | `domain/job`; `jobs` table. |
+| **Batch** | One piece of a Job's work: a 0-based batch index and a 1-based inclusive start/end line range in the raw JSONL. It also tracks its lease, attempts, per-batch counts, and output-shard key. It is the unit a worker claims and completes. | `domain/batch`; `batches` table. |
+| **Dedup claim** | A record that a particular normalized-text SHA-256 hash has already been claimed in a Job, including the batch and document ID that claimed it first. It is not a second copy of the document and does not delete or rewrite anything. | `domain/dedup`; `dedup_hashes` table, unique on `(job_id, content_hash)`. |
+| **Upload metadata** | A temporary staged-upload record. It points at a staged object and, after processing, at the Job created from it. It is not the Dataset created by submission. | `dataset.UploadMetadata`; `upload_metadata` table and `POST /uploads` flow. |
+
+### What “deduplication” actually does
+
+For each record that parses, has a non-empty ID and text, and passes the
+configured length limits:
+
+1. `service/processing` normalizes text when enabled: CRLF/CR become LF,
+   repeated spaces and tabs collapse to one space, and leading/trailing
+   whitespace is trimmed. It does not lowercase text.
+2. The processor calculates SHA-256 over that normalized text only. ID,
+   source, and metadata do not affect the hash; matching is case-sensitive.
+3. The worker asks `dedup.Repository.ClaimHash` to claim
+   `(job_id, content_hash)` in PostgreSQL. The unique key means only one
+   document in that Job wins. A winner is written to output; a later document
+   with the same hash increments the duplicate count and is omitted.
+4. Invalid and filtered records never make a dedup claim. A new Job has a
+   separate dedup scope, even when it processes the same Dataset.
+
+The original JSONL is preserved either way. Deduplication changes only which
+records appear in the processed output and how the Job counts them. A retry of
+the same batch/document is recognized as the same owner of its hash, so it
+can be emitted again when rebuilding that batch's shard rather than being
+misclassified as a duplicate.
+
+### How the concepts relate
+
+```text
+Dataset (one untouched source JSONL object)
+  └── Job (one run of the processing rules against that Dataset)
+        ├── saved config and aggregate outcome counts
+        ├── Batch 0 (source lines 1–N)  -> output shard 0
+        ├── Batch 1 (source lines N+1–2N) -> output shard 1
+        └── Dedup claims (normalized text hashes, scoped to this Job)
+
+Each source line -> a temporary document.Record in worker memory
+                  -> one outcome: accepted, duplicate, invalid, or filtered
+```
+
+The source object remains available as the untouched input. Only accepted
+records are written to output shards. The job-level invariant is:
 
 ```text
 input = accepted + duplicate + invalid + filtered
 ```
 
+`input` is the number of source lines. A blank or malformed line still counts
+as input and will normally be classified as invalid.
+
+The Job stores the processing configuration as JSONB. Its `input` count is
+known at submission time; the other counts accumulate as batches complete.
+The same balance rule applies to per-batch and job-level counts.
 `accepted` means a record passed validation/filtering and won the exact-dedup
 claim. Only accepted records are written to the output JSONL.
+
+Do not confuse the **Job status** `ACCEPTED` with the **record outcome**
+`accepted`: the Job's initial status means its request was constructed. The
+API normally responds after the Job has transitioned to `QUEUED`; the record
+outcome means a particular document survived the processing rules and dedup
+check.
 
 ### State transitions
 
