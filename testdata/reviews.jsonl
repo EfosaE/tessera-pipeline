@@ -1,0 +1,10 @@
+{"id":"d1","text":"The quick brown fox jumps over the lazy dog."}
+{"id":"d2","text":"  Distributed systems   are hard.  "}
+{"id":"d3","text":""}
+{"id":"d4","text":"The quick brown fox jumps over the lazy dog."}
+{"id":"d5"}
+{"id":"d6","text":"Hi"}
+{"id":"d7","text":"Kafka moves messages; workers process them."}
+{"id":"d8","text":"Distributed systems are hard."}
+{"id":"d9","text":"PostgreSQL stores the job and batch state."}
+{this line is broken json

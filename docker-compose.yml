@@ -1,0 +1,86 @@
+# Memory budget (4 GB VPS): keep this file lean. Enable one extra service per
+# milestone and measure usage with `docker stats` before adding the next.
+#
+# Run the Go binaries on the host with `make run-api` / `make run-worker`
+# while developing. To run them in containers instead:
+#   docker compose --profile app up --build
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: tessera
+      POSTGRES_USER: tessera
+      POSTGRES_PASSWORD: tessera
+    ports: [ "5432:5432" ]
+    volumes: [ "postgresdata:/var/lib/postgresql/data" ]
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U tessera -d tessera" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    profiles: [ "app" ]
+    build: { context: ., args: { CMD: api } }
+    env_file: .env
+    environment:
+      MINIO_ENDPOINT: http://minio:9000
+      DATABASE_URL: ${DATABASE_URL_CONTAINER:-postgres://tessera:tessera@postgres:5432/tessera?sslmode=disable}
+    ports: [ "8080:8080" ]
+    depends_on:
+      postgres: { condition: service_healthy }
+      minio: { condition: service_started }
+    restart: unless-stopped
+
+  worker:
+    profiles: [ "app" ]
+    build: { context: ., args: { CMD: worker } }
+    env_file: .env
+    environment:
+      MINIO_ENDPOINT: http://minio:9000
+      DATABASE_URL: ${DATABASE_URL_CONTAINER:-postgres://tessera:tessera@postgres:5432/tessera?sslmode=disable}
+    depends_on:
+      postgres: { condition: service_healthy }
+      minio: { condition: service_started }
+    restart: unless-stopped
+    # Scale: docker compose --profile app up --scale worker=3
+    # Give each replica a distinct identity: leave WORKER_ID unset in .env so it
+    # defaults to the container hostname.
+
+    # ---- Milestone 3: Kafka (KRaft mode, single broker). Roughly 500 MB+ RAM. ----
+    # kafka:
+    #   image: apache/kafka:3.8.0
+    #   ports: ["9092:9092"]
+    #   env_file: .env.kafka   # keep broker settings out of an `environment:` block too
+    #   # (move the KAFKA_* variables below into .env.kafka)
+    #   #   KAFKA_NODE_ID=1
+    #   #   KAFKA_PROCESS_ROLES=broker,controller
+    #   #   KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093
+    #   #   KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092
+    #   #   KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093
+    #   #   KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER
+    #   #   KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+    #   #   KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
+    #   #   KAFKA_HEAP_OPTS=-Xmx512m -Xms256m
+
+  minio:
+    profiles: [ "app" ]
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?set MINIO_ACCESS_KEY in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?set MINIO_SECRET_KEY in .env}
+    ports: [ "9000:9000", "9001:9001" ]
+    volumes: [ "miniodata:/data" ]
+    restart: unless-stopped
+  # ---- Milestone 6: Prometheus + Grafana ----
+  # prometheus:
+  #   image: prom/prometheus
+  #   volumes: ["./docker/prometheus.yml:/etc/prometheus/prometheus.yml"]
+  # grafana:
+  #   image: grafana/grafana
+
+volumes:
+  postgresdata:
+  miniodata:

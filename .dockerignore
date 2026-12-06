@@ -1,0 +1,8 @@
+.git
+.env
+.idea
+tmp
+data
+logs
+*.log
+coverage.out

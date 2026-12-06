@@ -1,0 +1,10 @@
+root = "."
+tmp_dir = "tmp"
+
+[build]
+  # Run `air -c .air.toml` for the API. For the worker use `make run-worker`.
+  cmd = "go build -o ./tmp/api ./cmd/api"
+  bin = "./tmp/api"
+  include_ext = ["go"]
+  exclude_dir = ["tmp", "data", "logs", "testdata"]
+  delay = 500
