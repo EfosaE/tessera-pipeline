@@ -123,7 +123,85 @@ repeat after the link is saved returns the existing job. Concurrent process
 requests are not protected by an atomic claim and can race before that link is
 written.
 
-## 5. Worker Algorithm
+## 5. Concrete End-to-End Example
+
+Imagine an analyst uploading four customer-review records and asking Tessera to
+keep text with at least 8 characters. The example uses direct submit; a staged
+upload reaches the same `Submit` path after the process request.
+
+### Input and request
+
+The uploaded file is canonical JSONL: one JSON record per line. This exact
+four-line input is also used by
+`internal/worker/mvp_integration_test.go`:
+
+```jsonl
+{"id":"one","text":"A useful training record"}
+{"id":"short","text":"tiny"}
+not json
+{"id":"duplicate","text":"A  useful training record"}
+```
+
+The client sends it as the `file` multipart field to
+`POST /api/v1/datasets`, with `min_length=8` and `batch_size=2`. The API's
+default config enables whitespace normalization; no maximum length is set.
+These settings are persisted with the job, so the worker applies the same
+rules later.
+
+### What happens to it
+
+For the concrete outcomes below, assume batch 0 is processed before batch 1,
+as in the integration test. If workers process them in the opposite order,
+line 4 may win the dedup claim instead; exactly one copy is still emitted.
+
+1. **API receives and preserves the bytes.** The handler streams the multipart
+   file to `ingest.Submit`. Ingestion writes the original JSONL to a raw object
+   key under `datasets/<datasetID>/raw/` and counts four lines. It does not
+   rewrite or clean the source.
+2. **Ingestion creates durable work.** One database transaction creates the
+   dataset, a job with `input_count=4` and the selected config, and two pending
+   batches. Batch 0 covers lines 1–2; batch 1 covers lines 3–4. The job becomes
+   `QUEUED` when that transaction commits. The API responds with the job ID,
+   `QUEUED`, and `total_documents: 4`.
+3. **A worker claims a batch.** The worker polls PostgreSQL and leases a
+   pending batch. It loads the job config and dataset's raw object, then scans
+   to just the claimed line range. Each line is considered one input record.
+4. **The worker applies rules to each line.**
+
+   | Line | Input and processing | Outcome |
+   | --- | --- | --- |
+   | 1 | Valid JSON with ID `one`. Text remains `A useful training record`; its 24 characters meet the minimum. The worker hashes the normalized text and this job wins the dedup claim. | Accepted; emitted to output |
+   | 2 | Valid JSON with ID `short`. `tiny` has 4 characters, below `min_length=8`. | Filtered; not emitted |
+   | 3 | `not json` cannot be parsed as a record. | Invalid; not emitted |
+   | 4 | Valid JSON with ID `duplicate`. Two spaces normalize to one, so its text becomes `A useful training record`. The hash matches line 1 in the same job. | Duplicate; not emitted |
+
+   Invalid JSON is counted rather than failing the batch. The deduplication
+   comparison uses normalized text, not the record ID, and is shared across
+   batches through PostgreSQL.
+5. **Each batch writes its shard, then records completion.** Batch 0 writes
+   line 1's accepted JSON to
+   `datasets/<datasetID>/processed/<jobID>/part-000000.jsonl`. Batch 1 writes
+   an empty shard to `.../part-000001.jsonl`, because neither of its records
+   is accepted. After storing each shard, the worker commits batch completion
+   and that batch's counts in a database transaction. Completing all batches
+   finalizes the job as `COMPLETED`.
+6. **The API reports and returns the result.** The final counts are
+   `input=4, accepted=1, duplicate=1, invalid=1, filtered=1`; these balance
+   because every input line has exactly one outcome. The report lists both
+   batch shard keys. The output endpoint streams the shards in batch order;
+   the empty second shard contributes no bytes, so the downloaded JSONL is:
+
+   ```jsonl
+   {"id":"one","text":"A useful training record"}
+   ```
+
+The worker may process the two batches in either order (or on separate
+workers); the job-level dedup claim ensures the repeated text is emitted only
+once. Which matching record wins can therefore depend on worker timing. This
+small example is an end-to-end walkthrough, not a promise of stable duplicate
+selection.
+
+## 6. Worker Algorithm
 
 `internal/worker.Runner.Run` repeatedly asks the batch repository for work. If
 none is available, it waits for `WORKER_POLL_INTERVAL`. On a claim it:
@@ -165,7 +243,7 @@ crash after claiming hashes but before saving the batch result. On retry,
 that record back into its shard rather than incorrectly counting it as a
 duplicate. Another document with the same hash remains a duplicate.
 
-## 6. Status, Report, and Output
+## 7. Status, Report, and Output
 
 - `GET /api/v1/jobs/{id}` returns status and aggregate counts.
 - `GET /api/v1/jobs/{id}/report` requires a completed job and balanced counts;
@@ -180,7 +258,7 @@ The output shards themselves are buffered in memory while a batch is processed.
 The original upload is streamed, but the memory cost of a worker is therefore
 related to the accepted output size of its largest batch.
 
-## 7. Persistence and Failure Boundaries
+## 8. Persistence and Failure Boundaries
 
 `domain/` defines interfaces; `infrastructure/pg_*_adapter.go` maps those
 interfaces to generated sqlc queries. `PgTxManager` stores the active pgx
@@ -195,7 +273,7 @@ after a DB commit, the batch is already complete and will not be counted again.
 The original-file write during ingest has the separate orphan-object risk
 described above.
 
-## 8. Package Map
+## 9. Package Map
 
 | Package                                              | What to read first                                              |
 | ---------------------------------------------------- | --------------------------------------------------------------- |
@@ -212,7 +290,7 @@ described above.
 | `internal/db/queries`, `internal/db/migrations`      | SQL and durable schema                                          |
 | `internal/handler`, `internal/router`                | HTTP contract                                                   |
 
-## 9. Tests and Local Development
+## 10. Tests and Local Development
 
 ```bash
 go test ./...
@@ -230,7 +308,7 @@ Postgres or MinIO server.
 the local PostgreSQL service; `make migrate-up` applies schema migrations.
 `make sqlc` regenerates query wrappers after SQL changes.
 
-## 10. Interview Walkthrough
+## 11. Interview Walkthrough
 
 ### A concise explanation
 
